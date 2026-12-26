@@ -311,6 +311,7 @@ button,[data-act],a{touch-action:manipulation;-webkit-touch-callout:none}
 .fsm{height:32px;padding:0 12px;border-radius:10px;border:0;background:var(--pri-soft);color:var(--pri);font-size:12.5px;font-weight:600;display:flex;align-items:center;gap:5px}
 .fsm.ghost{background:#F3F2F8;color:var(--ink2)}
 .fsm:active{transform:scale(.96)}
+.code{font-size:17px;font-weight:700;letter-spacing:.4px;white-space:nowrap;margin:4px 0 4px}
 </style>
 </head>
 <body>
@@ -437,9 +438,13 @@ function seed() {
   return s;
 }
 function load() { try { const s = JSON.parse(localStorage.getItem(KEY)); if (s && s.accounts) return s; } catch (e) {} return seed(); }
-function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
+function save(fromCloud) {
+  if (!fromCloud) S._ts = Date.now();
+  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
+  if (!fromCloud && typeof schedulePush === 'function') schedulePush();
+}
 
-let S = load(); save();
+let S = load(); save(true);
 let tab = 'inicio', accF = null, txF = 'all';
 let vm = today().slice(0, 7);
 
@@ -740,13 +745,134 @@ function viewAjustesBody() {
   <div class="card list">${S.accounts.map(a => `<div class="li" data-act="editAcc" data-id="${a.id}" style="cursor:pointer">
     <div class="tile" style="${tileStyle(a.color)}">${ic(ACC_ICON[a.type] || 'wallet', 20)}</div><div class="t"><div class="n">${esc(a.name)}</div><div class="s">${ACC_TYPES[a.type] || ''}</div></div>
     <div class="amt">${fmt(balance(a))}</div><span style="color:#C9C8D8">${ic('right', 18)}</span></div>`).join('') || '<div class="empty">Aún no tienes cuentas</div>'}</div>
+  <div class="sec"><h2>Nube</h2></div>
+  ${cloudCard()}
   <div class="sec"><h2>Datos</h2></div>
   <div class="card list">
     <div class="li" data-act="export" style="cursor:pointer"><div class="tile" style="${tileStyle('#5B3EE6')}">${ic('dl', 20)}</div><div class="t"><div class="n">Copiar respaldo</div><div class="s">Copia tus datos para guardarlos</div></div></div>
     <div class="li" data-act="import" style="cursor:pointer"><div class="tile" style="${tileStyle('#47B5D6')}">${ic('ul', 20)}</div><div class="t"><div class="n">Restaurar respaldo</div><div class="s">Pega un respaldo o elige un archivo</div></div></div>
     <div class="li" data-act="reset" style="cursor:pointer"><div class="tile" style="${tileStyle('#EF4444')}">${ic('trash', 20)}</div><div class="t"><div class="n" style="color:var(--red)">Borrar todo</div><div class="s">Empezar desde cero</div></div></div>
   </div>
-  <div class="hint">Tus datos se guardan solo en este dispositivo.</div>`;
+  <div class="hint">${getSync() && cloudReady() ? 'Tus datos se guardan cifrados en la nube con tu código.' : 'Tus datos se guardan solo en este dispositivo.'}</div>`;
+}
+
+/* ---------- Nube: sincronización con código secreto ----------
+   Los datos se cifran en el dispositivo (AES-GCM) con una clave sacada del código.
+   La base de datos solo guarda texto cifrado bajo un identificador (hash del código). */
+const CLOUD = { projectId: '', apiKey: '' };   // ID del proyecto y clave web (pública) de Firebase
+const SYNC_KEY = 'finanzas.sync.v1';
+const CODE_ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+let syncState = 'idle', pushT;
+const cloudReady = () => !!(CLOUD.projectId && CLOUD.apiKey);
+const getSync = () => { try { return JSON.parse(localStorage.getItem(SYNC_KEY)); } catch (e) { return null; } };
+const setSync = v => { try { v ? localStorage.setItem(SYNC_KEY, JSON.stringify(v)) : localStorage.removeItem(SYNC_KEY); } catch (e) {} };
+const normCode = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const fmtCode = c => normCode(c).match(/.{1,5}/g)?.join('-') || '';
+function newCode() { const b = crypto.getRandomValues(new Uint8Array(20)); return fmtCode([...b].map(x => CODE_ABC[x % 32]).join('')); }
+const b64 = buf => { const a = new Uint8Array(buf); let s = ''; for (let i = 0; i < a.length; i += 32768) s += String.fromCharCode.apply(null, a.subarray(i, i + 32768)); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function codeKeys(code) {
+  const enc = new TextEncoder(), n = normCode(code);
+  const id = [...new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode('finanzas-id:' + n)))].map(x => x.toString(16).padStart(2, '0')).join('');
+  const base = await crypto.subtle.importKey('raw', enc.encode(n), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: enc.encode('finanzas-salt:' + id), iterations: 150000, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  return { id, key };
+}
+async function encryptData(key, obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(obj)));
+  return JSON.stringify({ v: 1, iv: b64(iv), ct: b64(ct) });
+}
+async function decryptData(key, txt) {
+  const p = JSON.parse(txt);
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(p.iv) }, key, unb64(p.ct));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+/* Firestore (Google Firebase) por su API REST: un documento por código en la colección "sync". */
+const fsUrl = id => `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(CLOUD.projectId)}/databases/(default)/documents/sync/${id}?key=${encodeURIComponent(CLOUD.apiKey)}`;
+async function cloudGet(id) {
+  const r = await fetch(fsUrl(id));
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const f = (await r.json()).fields || {};
+  return { data: f.data?.stringValue, ts: +(f.ts?.integerValue || 0) };
+}
+async function cloudPut(id, data, ts) {
+  const r = await fetch(fsUrl(id), {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields: { data: { stringValue: data }, ts: { integerValue: String(ts) } } })
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+}
+function setSyncState(s) { syncState = s; if (tab === 'ajustes') render(); }
+function schedulePush() { if (!getSync() || !cloudReady()) return; clearTimeout(pushT); pushT = setTimeout(() => syncPush(), 1200); }
+async function syncPush() {
+  const sc = getSync(); if (!sc || !cloudReady()) return;
+  setSyncState('syncing');
+  try {
+    const { id, key } = await codeKeys(sc.code);
+    await cloudPut(id, await encryptData(key, S), S._ts || Date.now());
+    sc.last = Date.now(); setSync(sc); setSyncState('ok');
+  } catch (e) { setSyncState('error'); }
+}
+async function syncPull(manual) {
+  const sc = getSync(); if (!sc || !cloudReady()) return;
+  setSyncState('syncing');
+  try {
+    const { id, key } = await codeKeys(sc.code);
+    const row = await cloudGet(id);
+    if (!row) return syncPush();
+    if (+row.ts > (S._ts || 0)) { S = await decryptData(key, row.data); save(true); render(); if (manual) toast('Datos actualizados desde la nube'); }
+    else if ((S._ts || 0) > +row.ts) return syncPush();
+    else if (manual) toast('Todo está al día');
+    sc.last = Date.now(); setSync(sc); setSyncState('ok');
+  } catch (e) { setSyncState('error'); if (manual) toast('No se pudo conectar con la nube'); }
+}
+function cloudCard() {
+  if (!cloudReady()) return `<div class="card"><div class="k" style="font-size:13px;color:var(--ink2)">Sincronización en la nube</div><div class="fhint">Pendiente de configurar.</div></div>`;
+  const sc = getSync();
+  if (!sc) return `<div class="card">
+    <div class="k" style="font-size:13px;color:var(--ink2)">Sincroniza con un código secreto</div>
+    <div class="fhint" style="line-height:1.5">Tus datos se cifran en este dispositivo antes de subir. Usa el mismo código en otro teléfono o en la PC para ver lo mismo.</div>
+    <div class="factions" style="justify-content:flex-start"><button class="fsm" data-act="cloudNew">${ic('plus', 14, 2.6)} Crear código</button><button class="fsm ghost" data-act="cloudUse">Ya tengo un código</button></div></div>`;
+  const st = { syncing: ['Sincronizando…', 'var(--muted)'], ok: ['Sincronizado' + (sc.last ? ' · ' + new Date(sc.last).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' }) : ''), 'var(--green)'], error: ['Sin conexión · se reintentará', 'var(--red)'], idle: [sc.last ? 'Última vez ' + new Date(sc.last).toLocaleString('es', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'Listo', 'var(--muted)'] }[syncState];
+  return `<div class="card">
+    <div class="k" style="font-size:13px;color:var(--ink2)">Tu código</div><div class="code num">${esc(sc.code)}</div>
+    <div style="font-size:12.5px;font-weight:600;color:${st[1]}">● ${st[0]}</div>
+    <div class="factions"><span style="display:flex;gap:8px;flex-wrap:wrap"><button class="fsm" data-act="cloudCopy">Copiar código</button><button class="fsm ghost" data-act="cloudSync">Sincronizar ahora</button></span>
+    <button class="fsm ghost" data-act="cloudOff">Desvincular</button></div>
+    <div class="fhint" style="margin-top:12px;line-height:1.5">Guarda este código en un lugar seguro. Quien lo tenga puede ver tus datos, y sin él no se pueden recuperar.</div></div>`;
+}
+function cloudNew() {
+  const code = newCode();
+  setSync({ code, last: 0 }); if (!S._ts) S._ts = Date.now();
+  openSheet(`<div class="sh">Tu código secreto</div><div class="shp">Anótalo o cópialo. Lo necesitas para ver tus datos en otro dispositivo.</div>
+    <div style="text-align:center;font-size:18px;font-weight:700;letter-spacing:.5px;white-space:nowrap;padding:18px 10px;border-radius:16px;background:#F6F5FB;margin-bottom:14px;-webkit-user-select:all;user-select:all" class="num">${code}</div>
+    <button class="btn" id="cnCopy">Copiar código</button><button class="btn ghost mt" id="cnOk">Listo</button>`, r => {
+    r.querySelector('#cnCopy').onclick = async () => { try { await navigator.clipboard.writeText(code); toast('Código copiado'); } catch (e) { toast('Mantén presionado el código para copiarlo'); } };
+    r.querySelector('#cnOk').onclick = closeSheet;
+  });
+  syncPush();
+}
+function cloudUse() {
+  openSheet(`<div class="sh">Usar mi código</div><div class="shp">Escribe el código que creaste en tu otro dispositivo.</div>
+    <div class="field"><input class="input num" id="cuCode" placeholder="XXXXX-XXXXX-XXXXX-XXXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" style="text-align:center;letter-spacing:1px"></div>
+    <button class="btn" id="cuOk">Conectar</button>`, r => {
+    const inp = r.querySelector('#cuCode');
+    r.querySelector('#cuOk').onclick = async () => {
+      const code = fmtCode(inp.value); if (normCode(code).length !== 20) return shake(inp);
+      const btn = r.querySelector('#cuOk'); btn.textContent = 'Buscando…'; btn.disabled = true;
+      try {
+        const { id, key } = await codeKeys(code);
+        const row = await cloudGet(id);
+        if (!row) { toast('No encontré ese código'); btn.textContent = 'Conectar'; btn.disabled = false; return; }
+        const data = await decryptData(key, row.data);
+        confirmSheet('¿Usar los datos de la nube?', 'Los datos de este dispositivo se reemplazarán por los guardados con ese código.', 'Usar datos de la nube', () => {
+          S = data; save(true); setSync({ code, last: Date.now() }); syncState = 'ok'; render(); toast('Conectado a la nube');
+        });
+      } catch (e) { toast('No se pudo conectar'); btn.textContent = 'Conectar'; btn.disabled = false; }
+    };
+  });
 }
 
 /* ---------- Render ---------- */
@@ -926,6 +1052,10 @@ const ACT = {
     r.querySelector('#imOk').onclick = () => apply(r.querySelector('#imTxt').value);
     r.querySelector('#imFile').onclick = () => { const i = document.createElement('input'); i.type = 'file'; i.accept = 'application/json,.json,.txt'; i.onchange = async () => apply(await i.files[0].text()); i.click(); };
   }),
+  cloudNew: () => cloudNew(), cloudUse: () => cloudUse(),
+  cloudCopy: async () => { const c = getSync()?.code; try { await navigator.clipboard.writeText(c); toast('Código copiado'); } catch (e) { toast(c); } },
+  cloudSync: () => syncPull(true),
+  cloudOff: () => confirmSheet('¿Desvincular la nube?', 'Tus datos se quedan en este dispositivo y en la nube, pero dejarán de sincronizarse aquí. Guarda tu código si quieres volver a conectar.', 'Desvincular', () => { setSync(null); syncState = 'idle'; render(); toast('Nube desvinculada'); }),
   reset: () => confirmSheet('¿Borrar todos los datos?', 'Se eliminarán cuentas, movimientos y pagos. Las categorías vuelven a las de inicio.', 'Borrar todo', () => { S = blank(); save(); vm = today().slice(0, 7); render(); toast('Datos borrados'); })
 };
 document.addEventListener('click', e => {
@@ -936,6 +1066,8 @@ document.addEventListener('click', e => {
 });
 
 render();
+syncPull();
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncPull(); });
 if ('serviceWorker' in navigator && location.protocol === 'https:' && !location.hostname.endsWith('claude.ai') && !location.hostname.endsWith('claudeusercontent.com')) navigator.serviceWorker.register('sw.js').catch(() => {});
 </script>
 </body>
